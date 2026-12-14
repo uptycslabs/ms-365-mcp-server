@@ -23,7 +23,7 @@ To route Graph traffic through a proxy of your own (one that terminates the clie
 
 ## Prerequisites
 
-- Node.js >= 20
+- Node.js >= 22
 
 ## Features
 
