@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { coerceSearchRequestNumbers } from '../src/graph-tools.js';
+import { describe, expect, it, vi } from 'vitest';
+import type { z } from 'zod';
+import { coerceSearchRequestNumbers, registerGraphTools } from '../src/graph-tools.js';
 
 describe('coerceSearchRequestNumbers', () => {
   it('converts numeric-string size and from to numbers', () => {
@@ -71,5 +72,18 @@ describe('coerceSearchRequestNumbers', () => {
       requests: 'not-an-array',
     });
     expect(coerceSearchRequestNumbers({ requests: ['scalar'] })).toEqual({ requests: ['scalar'] });
+  });
+});
+
+describe('search-query registration', () => {
+  it('accepts a numeric-string size on the registered tool schema', () => {
+    const server = { registerTool: vi.fn() };
+    registerGraphTools(server as never, {} as never, { orgMode: true });
+    const call = server.registerTool.mock.calls.find((c: unknown[]) => c[0] === 'search-query');
+    const schema = (call![1] as { inputSchema: z.ZodTypeAny }).inputSchema;
+    const parsed = schema.parse({
+      body: { requests: [{ entityTypes: ['message'], query: { queryString: 'x' }, size: '25' }] },
+    }) as { body: { requests: Array<{ size: unknown }> } };
+    expect(parsed.body.requests[0].size).toBe(25);
   });
 });

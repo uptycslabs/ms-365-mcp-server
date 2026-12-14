@@ -2,8 +2,11 @@ name: Build
 
 on:
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -11,7 +14,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [ 20.x ]
+        node-version: [20.x]
 
     steps:
       - uses: actions/checkout@v6
@@ -22,39 +25,30 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
 
-      - name: Install patch-package (if needed)
-        run: npm i -D patch-package
-
       - name: Install dependencies
         run: npm ci
 
       - name: Generate
         run: npm run generate
 
+      - name: Check generated artifacts are up to date
+        run: git diff --exit-code
+
       - name: Lint code
         run: npm run lint
 
       - name: Check formatting
         run: npm run format:check
-      
+
       - name: Check Vulnerabilities
         run: npm audit --omit=dev
 
       # tsup strips types without checking them, so build alone cannot catch type errors
-      # Node 18 skips the @azure/* optional deps (engines >=20), so tsc can't find them
       - name: Type check
-        if: matrix.node-version != '18.x'
         run: npm run typecheck
 
       - name: Build TypeScript
         run: npm run build
 
-      # vitest 4 requires Node >= 20, so tests run on 20+ only
       - name: Run tests
-        if: matrix.node-version != '18.x'
         run: npm test
-
-      # On Node 18 we still verify the built artifact starts and loads its modules
-      - name: Smoke test (Node 18 runtime check)
-        if: matrix.node-version == '18.x'
-        run: node dist/index.js --list-presets

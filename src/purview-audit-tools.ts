@@ -1,6 +1,7 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import GraphClient from './graph-client.js';
+import { withServedInputSchema } from './lib/body-schema-budget.js';
 import logger from './logger.js';
 
 const POLL_INTERVAL_MS = 10_000;
@@ -65,9 +66,11 @@ async function fetchRecordsPage(
 }
 
 export function registerPurviewAuditTools(server: McpServer, graphClient: GraphClient): void {
-  server.tool(
-    'search-purview-audit-logs',
-    `Search Microsoft Purview audit logs.
+  const name = 'search-purview-audit-logs';
+  server.registerTool(
+    name,
+    {
+      description: `Search Microsoft Purview audit logs.
 
 This tool operates in two modes depending on the parameters provided:
 
@@ -86,71 +89,78 @@ Pass the nextLink back in a subsequent call to fetch the next page.
 
 Requires AuditLogsQuery.Read.All permission and org-mode (--org-mode flag).
 Uses the /beta API endpoint as this feature is not available in v1.0.`,
-    {
-      // ── Mode 1: new search ──────────────────────────────────────────────
-      filterStartDateTime: z
-        .string()
-        .optional()
-        .describe(
-          '(Mode 1) Start of the search time range (ISO 8601, e.g. 2024-01-01T00:00:00Z). Required when queryId is not provided.'
-        ),
-      filterEndDateTime: z
-        .string()
-        .optional()
-        .describe(
-          '(Mode 1) End of the search time range (ISO 8601, e.g. 2024-01-02T00:00:00Z). Required when queryId is not provided.'
-        ),
-      displayName: z.string().optional().describe('(Mode 1) Optional display name for this query'),
-      recordTypeFilters: z
-        .array(z.string())
-        .optional()
-        .describe(
-          '(Mode 1) Filter by audit record types, e.g. ["sharePoint", "azureActiveDirectory", "microsoftTeams"]. ' +
-            'See Microsoft docs for the full list of supported values.'
-        ),
-      keywordFilter: z
-        .string()
-        .optional()
-        .describe('(Mode 1) Free-text keyword search across non-indexed audit properties'),
-      serviceFilter: z
-        .string()
-        .optional()
-        .describe(
-          '(Mode 1) Filter by Microsoft service workload name (e.g. "Exchange", "SharePoint")'
-        ),
-      operationFilters: z
-        .array(z.string())
-        .optional()
-        .describe('(Mode 1) Filter by operation names (e.g. ["FileAccessed", "UserLoggedIn"])'),
-      userPrincipalNameFilters: z
-        .array(z.string())
-        .optional()
-        .describe('(Mode 1) Filter by user principal names (e.g. ["user@contoso.com"])'),
-      ipAddressFilters: z
-        .array(z.string())
-        .optional()
-        .describe('(Mode 1) Filter by client IP addresses'),
-      objectIdFilters: z
-        .array(z.string())
-        .optional()
-        .describe('(Mode 1) Filter by object IDs such as file or folder paths'),
-      administrativeUnitIdFilters: z
-        .array(z.string())
-        .optional()
-        .describe('(Mode 1) Filter by administrative unit IDs'),
-      // ── Mode 2: fetch existing query ────────────────────────────────────
-      queryId: z
-        .string()
-        .optional()
-        .describe(
-          '(Mode 2) ID of a previously completed audit log query. When provided, skips create and polling.'
-        ),
-      nextLink: z
-        .string()
-        .optional()
-        .describe(
-          '(Mode 2) Pagination cursor from a previous response. When provided with queryId, fetches the next page of results.'
-        ),
+      inputSchema: withServedInputSchema(
+        z.object({
+          // ── Mode 1: new search ──────────────────────────────────────────────
+          filterStartDateTime: z
+            .string()
+            .optional()
+            .describe(
+              '(Mode 1) Start of the search time range (ISO 8601, e.g. 2024-01-01T00:00:00Z). Required when queryId is not provided.'
+            ),
+          filterEndDateTime: z
+            .string()
+            .optional()
+            .describe(
+              '(Mode 1) End of the search time range (ISO 8601, e.g. 2024-01-02T00:00:00Z). Required when queryId is not provided.'
+            ),
+          displayName: z
+            .string()
+            .optional()
+            .describe('(Mode 1) Optional display name for this query'),
+          recordTypeFilters: z
+            .array(z.string())
+            .optional()
+            .describe(
+              '(Mode 1) Filter by audit record types, e.g. ["sharePoint", "azureActiveDirectory", "microsoftTeams"]. ' +
+                'See Microsoft docs for the full list of supported values.'
+            ),
+          keywordFilter: z
+            .string()
+            .optional()
+            .describe('(Mode 1) Free-text keyword search across non-indexed audit properties'),
+          serviceFilter: z
+            .string()
+            .optional()
+            .describe(
+              '(Mode 1) Filter by Microsoft service workload name (e.g. "Exchange", "SharePoint")'
+            ),
+          operationFilters: z
+            .array(z.string())
+            .optional()
+            .describe('(Mode 1) Filter by operation names (e.g. ["FileAccessed", "UserLoggedIn"])'),
+          userPrincipalNameFilters: z
+            .array(z.string())
+            .optional()
+            .describe('(Mode 1) Filter by user principal names (e.g. ["user@contoso.com"])'),
+          ipAddressFilters: z
+            .array(z.string())
+            .optional()
+            .describe('(Mode 1) Filter by client IP addresses'),
+          objectIdFilters: z
+            .array(z.string())
+            .optional()
+            .describe('(Mode 1) Filter by object IDs such as file or folder paths'),
+          administrativeUnitIdFilters: z
+            .array(z.string())
+            .optional()
+            .describe('(Mode 1) Filter by administrative unit IDs'),
+          // ── Mode 2: fetch existing query ────────────────────────────────────
+          queryId: z
+            .string()
+            .optional()
+            .describe(
+              '(Mode 2) ID of a previously completed audit log query. When provided, skips create and polling.'
+            ),
+          nextLink: z
+            .string()
+            .optional()
+            .describe(
+              '(Mode 2) Pagination cursor from a previous response. When provided with queryId, fetches the next page of results.'
+            ),
+        }),
+        name
+      ),
     },
     async (params) => {
       // ── Mode 2: fetch records for an existing queryId ────────────────────

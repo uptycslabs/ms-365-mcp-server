@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { registerGraphTools } from '../src/graph-tools.js';
 import type { GraphClient } from '../src/graph-client.js';
+import { registerGraphTools } from '../src/graph-tools.js';
 
 vi.mock('../src/logger.js', () => ({
   default: { info: vi.fn(), error: vi.fn(), warn: vi.fn() },
@@ -10,7 +10,7 @@ vi.mock('../src/logger.js', () => ({
 // body-field-fallback.test.ts can't show that spec-derived shapes are trimmed subsets,
 // which is exactly what decides whether a body gets nested (#620)
 describe('Misplaced request body wrapping (issue #620)', () => {
-  let mockServer: { tool: ReturnType<typeof vi.fn>; registerTool: ReturnType<typeof vi.fn> };
+  let mockServer: { registerTool: ReturnType<typeof vi.fn> };
   let mockGraphClient: GraphClient;
 
   beforeEach(() => {
@@ -19,14 +19,14 @@ describe('Misplaced request body wrapping (issue #620)', () => {
     // (message-signoff.test.ts) out of the picture.
     vi.stubEnv('MS365_MCP_MESSAGE_SIGNOFF_PREFIX', '');
     vi.stubEnv('MS365_MCP_MESSAGE_SIGNOFF_SUFFIX', '');
-    mockServer = { tool: vi.fn(), registerTool: vi.fn() };
+    mockServer = { registerTool: vi.fn() };
     mockGraphClient = {
       graphRequest: vi.fn().mockResolvedValue({ content: [{ type: 'text', text: '{}' }] }),
     } as unknown as GraphClient;
   });
 
   function getToolHandler(toolName: string) {
-    registerGraphTools(mockServer, mockGraphClient, false, undefined, true);
+    registerGraphTools(mockServer, mockGraphClient, { orgMode: true });
     const call = mockServer.registerTool.mock.calls.find((c: unknown[]) => c[0] === toolName);
     expect(call).toBeDefined();
     return call![call!.length - 1] as (params: Record<string, unknown>) => Promise<unknown>;

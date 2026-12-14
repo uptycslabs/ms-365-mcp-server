@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  buildAllowedScopeDiagnostics,
   buildScopesFromEndpoints,
   collapseScopeHierarchy,
   parseAllowedScopes,
@@ -161,6 +162,15 @@ describe('allowed scope helpers', () => {
       );
     });
 
+    it('treats Chat.Read and Chat.ReadWrite as covering ChatMessage.Read', () => {
+      expect(collapseScopeHierarchy(['Chat.Read'])).toEqual(
+        expect.arrayContaining(['Chat.Read', 'Chat.ReadBasic', 'ChatMessage.Read'])
+      );
+      expect(collapseScopeHierarchy(['Chat.ReadWrite'])).toEqual(
+        expect.arrayContaining(['Chat.ReadWrite', 'Chat.Read', 'ChatMessage.Read'])
+      );
+    });
+
     it('treats broad .All Graph scopes as covering narrower read scopes', () => {
       expect(collapseScopeHierarchy(['Files.ReadWrite.All', 'Sites.ReadWrite.All'])).toEqual(
         expect.arrayContaining([
@@ -173,5 +183,30 @@ describe('allowed scope helpers', () => {
         ])
       );
     });
+  });
+});
+
+// Graph rejects ChatMessage.Read on /chats/{id}/messages* with 403 and asks for
+// Chat.Read or Chat.ReadWrite (issue #849).
+describe('chat message read tools', () => {
+  const tools = ['list-chat-messages', 'get-chat-message', 'list-chat-message-hosted-contents'];
+  const disabledWith = (allowedScopes: string) =>
+    buildAllowedScopeDiagnostics({ orgMode: true, allowedScopes })
+      .disabledTools.map((t) => t.toolName)
+      .filter((name) => tools.includes(name));
+
+  it('are disabled when only ChatMessage.Read is allowed', () => {
+    expect(disabledWith('Chat.ReadBasic ChatMessage.Read').sort()).toEqual([...tools].sort());
+  });
+
+  it('are enabled by Chat.Read or Chat.ReadWrite', () => {
+    expect(disabledWith('Chat.Read')).toEqual([]);
+    expect(disabledWith('Chat.ReadWrite')).toEqual([]);
+  });
+
+  it('request Chat.Read at login', () => {
+    expect(resolveAuthScopes({ orgMode: true, enabledTools: `^(${tools.join('|')})$` })).toEqual([
+      'Chat.Read',
+    ]);
   });
 });
