@@ -7,8 +7,8 @@ import os from 'os';
  * Structured JSON audit log for tool invocations.
  *
  * Why a separate logger: the operational logger (`./logger.ts`) emits
- * human-friendly text and may incidentally include large tool params for
- * debugging. The audit log has a stricter, machine-parseable shape and a
+ * human-friendly text for debugging, describing values only by shape (see
+ * `lib/log-safe.ts`) unless `MS365_MCP_REDACT_PII=false`. The audit log has a stricter, machine-parseable shape and a
  * narrower allowlist of fields — it is the artifact that satisfies the
  * "who accessed what, when" requirement of data-subject access requests
  * (DSARs) and audit trails under common privacy regimes (GDPR, HIPAA,
@@ -18,11 +18,25 @@ import os from 'os';
  *  - `user_principal_name` is the *identity claim* from the bearer token and
  *    is required for the audit trail to be useful. It IS personal data.
  *  - `target_resource.id` points at the affected Graph resource but does
- *    not expose its contents (e.g. a message-id, not the message body).
+ *    not expose its contents (e.g. a message-id, not the message body). It is
+ *    built by substituting ID-like path parameters, so on a `/users/{user-id}`
+ *    tool it records whatever identifier the caller passed, which may be a full
+ *    email address.
  *  - `error_type` / `error_code` are recorded but raw error messages are NOT,
  *    because upstream library errors can incidentally include token fragments
  *    or query-string PII.
- *  - Tool parameters and Graph response bodies are NEVER written here.
+ *  - `recipient_count` / `recipient_domains` / `recipient_domains_truncated` are
+ *    derived from any request body carrying recipient-shaped arrays, several
+ *    levels down: sends, invites and file shares, but also drafts, edits and
+ *    findMeetingTimes, since it keys on body shape rather than the endpoint.
+ *    Domain part only, and only when it parses as a plain hostname: never the
+ *    local part of an address, never a subject or message body. Deliberate, so
+ *    that mail leaving the organisation is distinguishable in the trail from an
+ *    ordinary internal reply.
+ *  - Apart from that and `target_resource.id` above, tool parameters and Graph
+ *    response bodies are NEVER written to THIS log. The operational logger is
+ *    separate and records only their shape (names, sizes, statuses), not their
+ *    content, unless `MS365_MCP_REDACT_PII=false`.
  *
  * Opt-out: set `MS365_MCP_AUDIT_LOG=false` to disable when audit is
  * collected through a separate sink (sidecar, OpenTelemetry, etc.).
@@ -70,6 +84,8 @@ const auditLogger = winston.createLogger({
         process.env.SILENT === '1' ||
         process.env.VITEST === 'true',
     }),
+    // Not bounded like the diagnostic logs: this is the audit trail, so when old
+    // records go is up to the operator.
     new winston.transports.File({
       filename: auditLogPath,
       options: { flags: 'a', mode: FILE_MODE },
@@ -85,8 +101,20 @@ export interface AuditEvent {
   user_principal_name?: string;
   tool: string;
   http_method?: string;
+  http_status?: number;
+  graph_batch_subrequest_count?: number;
+  graph_batch_http_status_counts?: Record<string, number>;
+  graph_batch_error_code_counts?: Record<string, number>;
   status: AuditStatus;
+  reason?: string;
+  missing_scopes?: string[];
   duration_ms?: number;
+  recipient_count?: number;
+  recipient_domains?: string[];
+  recipient_domains_truncated?: boolean;
+  result_count?: number;
+  result_has_more?: boolean;
+  response_bytes?: number;
   target_resource?: { type: string; id?: string };
   error_type?: string;
   error_code?: string | number;

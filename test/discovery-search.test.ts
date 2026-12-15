@@ -42,6 +42,8 @@ const cases: Case[] = [
   // so these rely on the descriptionOverride entries in endpoints.json.
   { query: 'search my inbox for an email', expect: 'list-mail-messages', inTop: 5 },
   { query: 'read the full body of an email', expect: 'get-mail-message', inTop: 5 },
+  { query: 'triage inbox', expect: 'read-mail-text', inTop: 3 },
+  { query: 'skim many emails at once', expect: 'read-mail-text', inTop: 3 },
   { query: 'save a draft email', expect: 'create-draft-email', inTop: 5 },
   { query: 'mark email as read', expect: 'update-mail-message', inTop: 5 },
   { query: 'move email to deleted items', expect: 'delete-mail-message', inTop: 5 },
@@ -74,6 +76,11 @@ const cases: Case[] = [
   { query: 'download bytes', expect: 'download-bytes', inTop: 5 },
   { query: 'profile photo', expect: 'download-bytes', inTop: 10 },
   { query: 'parse teams url', expect: 'parse-teams-url', inTop: 5 },
+  // SharePoint site pages. "page content" alone still ranks the OneNote page-content tools first.
+  { query: 'list sharepoint site pages', expect: 'list-sharepoint-site-pages', inTop: 1 },
+  { query: 'sharepoint news posts', expect: 'list-sharepoint-site-pages', inTop: 1 },
+  { query: 'sharepoint intranet page text', expect: 'get-sharepoint-site-page', inTop: 1 },
+  { query: 'read sharepoint page content', expect: 'get-sharepoint-site-page', inTop: 5 },
   // Users
   { query: 'search users', expect: 'list-users', inTop: 10 },
   { query: 'user manager', expect: 'get-user-manager', inTop: 10 },

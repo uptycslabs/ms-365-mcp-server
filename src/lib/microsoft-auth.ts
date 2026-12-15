@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import logger from '../logger.js';
+import { describeText, summarizeError } from './log-safe.js';
 import { getCloudEndpoints, type CloudType } from '../cloud-config.js';
 
 /**
@@ -30,7 +31,7 @@ function buildResourceMetadataUrl(req: Request, publicUrl?: string | null): stri
   return `${origin}/.well-known/oauth-protected-resource`;
 }
 
-function buildWwwAuthenticate(
+export function buildWwwAuthenticate(
   req: Request,
   error: string,
   description: string,
@@ -55,7 +56,9 @@ function isJwtExpired(token: string): boolean {
   }
 }
 
+// subscriptions/listen is left out on purpose: it opens a long-lived stream
 const DISCOVERY_METHODS = new Set([
+  'server/discover',
   'initialize',
   'notifications/initialized',
   'tools/list',
@@ -211,6 +214,246 @@ export function toOAuthErrorResponse(error: unknown): {
   };
 }
 
+// AADSTS700025 — "Client is public so neither 'client_assertion' nor
+// 'client_secret' should be presented". One app registration can hold both a
+// Web redirect URI, which requires the secret, and a Mobile and desktop one,
+// which forbids it, so whether to send the secret is a property of the exchange
+// rather than of our configuration. A loopback URI is legal under either
+// platform, so we can't tell them apart from the redirect_uri alone — send the
+// secret, and let Entra tell us when this particular exchange didn't want one.
+const PUBLIC_CLIENT_SECRET_REJECTED = 700025;
+
+function isPublicClientRejection(body: UpstreamOAuthErrorBody | null): boolean {
+  // parseUpstreamOAuthError only guarantees `error` is a string, so error_codes
+  // is whatever the upstream sent. Anything but an array of numbers isn't Entra
+  // answering us, and must not turn into a TypeError that costs the caller the
+  // OAuth passthrough and hands it a bare 500 instead.
+  return (
+    Array.isArray(body?.error_codes) && body.error_codes.includes(PUBLIC_CLIENT_SECRET_REJECTED)
+  );
+}
+
+type TokenResponse =
+  | { ok: true; json: unknown }
+  | { ok: false; status: number; raw: string; parsed: UpstreamOAuthErrorBody | null };
+
+async function postTokenRequest(tokenUrl: string, params: URLSearchParams): Promise<TokenResponse> {
+  const response = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: params,
+  });
+
+  if (response.ok) {
+    return { ok: true, json: await response.json() };
+  }
+
+  const raw = await response.text();
+  return { ok: false, status: response.status, raw, parsed: parseUpstreamOAuthError(raw) };
+}
+
+/**
+ * POST to the token endpoint, retrying once without client_secret if Entra
+ * rejects it as a public client. See PUBLIC_CLIENT_SECRET_REJECTED.
+ */
+async function requestToken<T>(
+  tokenUrl: string,
+  params: URLSearchParams,
+  clientSecret: string | undefined,
+  failureMessage: string
+): Promise<T> {
+  if (!clientSecret) {
+    return unwrapToken(await postTokenRequest(tokenUrl, params), failureMessage);
+  }
+
+  const withSecret = new URLSearchParams(params);
+  withSecret.append('client_secret', clientSecret);
+
+  let result = await postTokenRequest(tokenUrl, withSecret);
+
+  if (!result.ok && isPublicClientRejection(result.parsed)) {
+    // Carry the first attempt's correlation_id: if the retry then fails for an
+    // unrelated reason, this is the only record that a 700025 came before it.
+    logger.info(
+      'Upstream rejected client_secret as a public client (AADSTS700025) — retrying without it',
+      {
+        status: result.status,
+        error_codes: result.parsed?.error_codes,
+        correlation_id: result.parsed?.correlation_id,
+      }
+    );
+    // params is the untouched copy, so the retry is the same request minus the secret.
+    result = await postTokenRequest(tokenUrl, params);
+  }
+
+  return unwrapToken(result, failureMessage);
+}
+
+function unwrapToken<T>(result: TokenResponse, failureMessage: string): T {
+  if (result.ok) {
+    return result.json as T;
+  }
+
+  if (result.parsed) {
+    logger.warn(`Token endpoint upstream OAuth error: ${result.parsed.error}`, {
+      status: result.status,
+      error: result.parsed.error,
+      suberror: result.parsed.suberror,
+      error_codes: result.parsed.error_codes,
+      correlation_id: result.parsed.correlation_id,
+    });
+    throw new OAuthUpstreamError(result.status, result.raw, result.parsed);
+  }
+
+  logger.error(
+    `${failureMessage}: HTTP ${result.status}, unparsed body ${describeText(result.raw)}`
+  );
+  throw new Error(`${failureMessage}: ${result.raw}`);
+}
+
+export type CredentialVerdict = 'accepted' | 'rejected' | 'unavailable' | 'malformed';
+
+export interface ClientCredentialCheck {
+  ok: boolean;
+  verdict: CredentialVerdict;
+  checkedAt: string;
+  status?: number;
+  error?: string;
+  error_codes?: number[];
+  correlation_id?: string;
+  detail?: string;
+}
+
+const SELF_TEST_TIMEOUT_MS = 15_000;
+const SAFE_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/**
+ * Startup self-test for a confidential client: ask Microsoft for an app token with
+ * the configured client id, secret and tenant, and discard it. It establishes one
+ * thing only: whether Microsoft accepts these app credentials. It says nothing
+ * about user sign-in, On-Behalf-Of exchange, Graph permissions or Claude.
+ *
+ * Verdicts: `accepted` (a well-formed token came back), `rejected` (Microsoft
+ * answered with an OAuth error: AADSTS7000215 wrong secret value, 7000222 expired,
+ * 700016 unknown client id), `unavailable` (no answer within the deadline, or a
+ * network failure), `malformed` (an answer that is neither). Never throws; never
+ * records the secret, a token or a response body; bounded by a deadline that
+ * covers the body read.
+ */
+export async function checkClientCredentials(
+  clientId: string,
+  clientSecret: string,
+  tenantId: string,
+  cloudType: CloudType = 'global',
+  timeoutMs: number = SELF_TEST_TIMEOUT_MS
+): Promise<ClientCredentialCheck> {
+  const checkedAt = new Date().toISOString();
+  const cloudEndpoints = getCloudEndpoints(cloudType);
+  const graphBase = cloudEndpoints.graphApi.replace(/\/$/, '');
+  const params = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: clientId,
+    client_secret: clientSecret,
+    scope: `${graphBase}/.default`,
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${cloudEndpoints.authority}/${tenantId}/oauth2/v2.0/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params,
+      signal: controller.signal,
+    });
+    const raw = await response.text();
+    let json: unknown = null;
+    try {
+      json = JSON.parse(raw);
+    } catch {
+      json = null;
+    }
+    const obj = json && typeof json === 'object' ? (json as Record<string, unknown>) : null;
+    if (response.ok) {
+      if (obj && typeof obj.access_token === 'string' && obj.access_token.length > 0) {
+        return { ok: true, verdict: 'accepted', checkedAt, status: response.status };
+      }
+      return {
+        ok: false,
+        verdict: 'malformed',
+        checkedAt,
+        status: response.status,
+        detail: `HTTP ${response.status} without a token (${raw.length} chars)`,
+      };
+    }
+    if (obj && typeof obj.error === 'string' && SAFE_CODE.test(obj.error)) {
+      const codes = Array.isArray(obj.error_codes)
+        ? obj.error_codes.filter((c): c is number => Number.isInteger(c))
+        : [];
+      const corr =
+        typeof obj.correlation_id === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(obj.correlation_id)
+          ? obj.correlation_id
+          : undefined;
+      return {
+        ok: false,
+        verdict: 'rejected',
+        checkedAt,
+        status: response.status,
+        error: obj.error,
+        error_codes: codes,
+        correlation_id: corr,
+      };
+    }
+    return {
+      ok: false,
+      verdict: 'malformed',
+      checkedAt,
+      status: response.status,
+      detail: `HTTP ${response.status}, unparsed response (${raw.length} chars)`,
+    };
+  } catch (error) {
+    const timedOut = controller.signal.aborted;
+    return {
+      ok: false,
+      verdict: 'unavailable',
+      checkedAt,
+      detail: timedOut
+        ? `no answer within ${timeoutMs} ms`
+        : `request failed: ${summarizeError(error)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The one line the startup self-test prints. Only two codes justify a conclusion
+ * about the secret: 7000215 (the value sent is not a current secret of the app)
+ * and 7000222 (the secret has expired). Every other rejection is reported with
+ * its code and left for the troubleshooting table; it is not called a bad secret.
+ */
+export function credentialCheckMessage(c: ClientCredentialCheck, tenantId: string): string {
+  const codes = (c.error_codes ?? []).join(', ');
+  const ref = `${c.error ?? 'none'}, error_codes [${codes}], correlation_id ${c.correlation_id ?? 'none'}`;
+  switch (c.verdict) {
+    case 'accepted':
+      return `Startup self-test: Microsoft accepted the client id and secret for tenant ${tenantId}. (App credentials only; not a test of user sign-in or Graph access.)`;
+    case 'rejected':
+      if (c.error_codes?.includes(7000215)) {
+        return `Startup self-test FAILED: Microsoft rejected the client secret as not a current secret value of this app (${ref}). Sign-ins will fail until the secret value is corrected and the revision restarted.`;
+      }
+      if (c.error_codes?.includes(7000222)) {
+        return `Startup self-test FAILED: the client secret has expired (${ref}). Sign-ins will fail until a new secret is created, stored, and the revision restarted.`;
+      }
+      return `Startup self-test FAILED: Microsoft rejected the app credentials (${ref}). Look the code up in the troubleshooting table; this says nothing about the secret value.`;
+    case 'unavailable':
+      return `Startup self-test could not be completed (${c.detail ?? 'unknown'}); the credentials were not judged. Check network access to the Microsoft login endpoint.`;
+    default:
+      return `Startup self-test inconclusive: ${c.detail ?? 'unexpected answer'}; the credentials were not judged.`;
+  }
+}
+
 /**
  * Exchange authorization code for access token
  */
@@ -221,7 +464,8 @@ export async function exchangeCodeForToken(
   clientSecret: string | undefined,
   tenantId: string = 'common',
   codeVerifier?: string,
-  cloudType: CloudType = 'global'
+  cloudType: CloudType = 'global',
+  scope?: string
 ): Promise<{
   access_token: string;
   token_type: string;
@@ -237,42 +481,26 @@ export async function exchangeCodeForToken(
     client_id: clientId,
   });
 
-  // Add client_secret for confidential clients
-  if (clientSecret) {
-    params.append('client_secret', clientSecret);
-  }
-
   // Add code_verifier for PKCE flow
   if (codeVerifier) {
     params.append('code_verifier', codeVerifier);
   }
 
-  const response = await fetch(`${cloudEndpoints.authority}/${tenantId}/oauth2/v2.0/token`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: params,
-  });
-
-  if (!response.ok) {
-    const raw = await response.text();
-    const parsed = parseUpstreamOAuthError(raw);
-    if (parsed) {
-      logger.warn(`Token endpoint upstream OAuth error: ${parsed.error}`, {
-        status: response.status,
-        error: parsed.error,
-        suberror: parsed.suberror,
-        error_codes: parsed.error_codes,
-        correlation_id: parsed.correlation_id,
-      });
-      throw new OAuthUpstreamError(response.status, raw, parsed);
-    }
-    logger.error(`Failed to exchange code for token: ${raw}`);
-    throw new Error(`Failed to exchange code for token: ${raw}`);
+  // `scope` is optional at the v2 token endpoint for work/school accounts, but
+  // personal Microsoft accounts (the consumers authority) refuse a redemption
+  // without it when the token's audience is the app itself, as it is under
+  // --obo: AADSTS70011 "The provided request must include a 'scope' input
+  // parameter". Callers that know the resource pass it; others are unchanged.
+  if (scope) {
+    params.append('scope', scope);
   }
 
-  return response.json();
+  return requestToken(
+    `${cloudEndpoints.authority}/${tenantId}/oauth2/v2.0/token`,
+    params,
+    clientSecret,
+    'Failed to exchange code for token'
+  );
 }
 
 /**
@@ -283,7 +511,8 @@ export async function refreshAccessToken(
   clientId: string,
   clientSecret: string | undefined,
   tenantId: string = 'common',
-  cloudType: CloudType = 'global'
+  cloudType: CloudType = 'global',
+  scope?: string
 ): Promise<{
   access_token: string;
   token_type: string;
@@ -298,34 +527,16 @@ export async function refreshAccessToken(
     client_id: clientId,
   });
 
-  if (clientSecret) {
-    params.append('client_secret', clientSecret);
+  // See exchangeCodeForToken: personal accounts need the resource scope on
+  // refresh too when the token audience is the app itself (--obo).
+  if (scope) {
+    params.append('scope', scope);
   }
 
-  const response = await fetch(`${cloudEndpoints.authority}/${tenantId}/oauth2/v2.0/token`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: params,
-  });
-
-  if (!response.ok) {
-    const raw = await response.text();
-    const parsed = parseUpstreamOAuthError(raw);
-    if (parsed) {
-      logger.warn(`Token endpoint upstream OAuth error: ${parsed.error}`, {
-        status: response.status,
-        error: parsed.error,
-        suberror: parsed.suberror,
-        error_codes: parsed.error_codes,
-        correlation_id: parsed.correlation_id,
-      });
-      throw new OAuthUpstreamError(response.status, raw, parsed);
-    }
-    logger.error(`Failed to refresh token: ${raw}`);
-    throw new Error(`Failed to refresh token: ${raw}`);
-  }
-
-  return response.json();
+  return requestToken(
+    `${cloudEndpoints.authority}/${tenantId}/oauth2/v2.0/token`,
+    params,
+    clientSecret,
+    'Failed to refresh token'
+  );
 }

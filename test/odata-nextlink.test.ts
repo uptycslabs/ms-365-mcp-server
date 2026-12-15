@@ -14,6 +14,7 @@ vi.mock('../src/cloud-config.js', () => ({
     graphApi: 'https://graph.microsoft.com',
     authority: 'https://login.microsoftonline.com',
   }),
+  getGraphBaseUrl: () => 'https://graph.microsoft.com',
 }));
 
 vi.mock('../src/lib/microsoft-auth.js', () => ({
@@ -45,7 +46,7 @@ describe('OData nextLink preservation', () => {
     graphClient = new GraphClient(mockAuthManager as any, mockSecrets);
   });
 
-  it('should preserve @odata.nextLink in response while removing other @odata properties', async () => {
+  it('should preserve @odata.nextLink and @odata.count in response while removing other @odata properties', async () => {
     const mockFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(
         JSON.stringify({
@@ -63,7 +64,7 @@ describe('OData nextLink preservation', () => {
 
     expect(parsed['@odata.nextLink']).toBe('https://graph.microsoft.com/v1.0/me/messages?$skip=10');
     expect(parsed['@odata.context']).toBeUndefined();
-    expect(parsed['@odata.count']).toBeUndefined();
+    expect(parsed['@odata.count']).toBe(42);
 
     mockFetch.mockRestore();
   });
@@ -86,5 +87,56 @@ describe('OData nextLink preservation', () => {
     expect(parsed['@odata.context']).toBeUndefined();
 
     mockFetch.mockRestore();
+  });
+
+  // Each SharePoint list item read with $expand=fields carries its own metadata URL (#893)
+  it("strips a property's own annotations but keeps a nested collection's nextLink and count", async () => {
+    const mockFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          value: [
+            {
+              id: '1',
+              '@microsoft.graph.downloadUrl': 'https://example.sharepoint.com/download',
+              'fields@odata.context':
+                "https://graph.microsoft.com/v1.0/$metadata#drives('x')/list/items('1')/fields/$entity",
+              'fields@odata.type': '#microsoft.graph.fieldValueSet',
+              fields: { FileLeafRef: 'a.txt' },
+              'children@odata.nextLink': 'https://graph.microsoft.com/v1.0/next',
+              'children@odata.count': 3,
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    );
+
+    const result = await graphClient.graphRequest('/drives/x/list/items');
+
+    expect(JSON.parse(result.content[0].text).value[0]).toEqual({
+      id: '1',
+      '@microsoft.graph.downloadUrl': 'https://example.sharepoint.com/download',
+      fields: { FileLeafRef: 'a.txt' },
+      'children@odata.nextLink': 'https://graph.microsoft.com/v1.0/next',
+      'children@odata.count': 3,
+    });
+
+    mockFetch.mockRestore();
+  });
+
+  it('strips the same annotations from a body that carries its headers', () => {
+    const result = graphClient.formatJsonResponse({
+      data: {
+        '@odata.context': 'https://graph.microsoft.com/v1.0/$metadata#items',
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/next',
+        value: [{ id: '1', 'fields@odata.context': 'https://graph.microsoft.com/x', fields: {} }],
+      },
+      _headers: { etag: 'W/"1"' },
+    });
+
+    expect(JSON.parse(result.content[0].text)).toEqual({
+      '@odata.nextLink': 'https://graph.microsoft.com/v1.0/next',
+      value: [{ id: '1', fields: {} }],
+    });
   });
 });

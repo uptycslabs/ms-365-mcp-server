@@ -1,9 +1,9 @@
+import { McpServer } from '@modelcontextprotocol/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { registerGraphTools } from '../src/graph-tools.js';
 import { registerAuthTools } from '../src/auth-tools.js';
-import GraphClient from '../src/graph-client.js';
 import AuthManager from '../src/auth.js';
+import GraphClient from '../src/graph-client.js';
+import { registerGraphTools } from '../src/graph-tools.js';
 
 vi.mock('../src/logger.js', () => ({
   default: {
@@ -30,24 +30,21 @@ vi.mock('../src/generated/client.js', () => ({
 describe('Multi-account support', () => {
   let server: McpServer;
   let graphClient: GraphClient;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- McpServer.tool() has ~6 overloads; spying it requires any
-  let toolSpy: any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let registerToolSpy: any;
 
   beforeEach(() => {
     server = new McpServer({ name: 'test', version: '1.0.0' });
     graphClient = {} as GraphClient;
-    toolSpy = vi.spyOn(server, 'tool').mockImplementation((() => {}) as any);
     registerToolSpy = vi.spyOn(server, 'registerTool').mockImplementation((() => {}) as any);
   });
 
   describe('account parameter injection (Layer 2)', () => {
     it('should inject account param with known accounts in description when multiAccount=true', () => {
-      registerGraphTools(server, graphClient, false, undefined, false, undefined, true, [
-        'user@outlook.com',
-        'work@company.com',
-      ]);
+      registerGraphTools(server, graphClient, {
+        multiAccount: true,
+        accountNames: ['user@outlook.com', 'work@company.com'],
+      });
 
       const toolCall = registerToolSpy.mock.calls.find(([name]) => name === 'list-mail-messages');
       expect(toolCall).toBeDefined();
@@ -57,7 +54,7 @@ describe('Multi-account support', () => {
     });
 
     it('should not inject account param when multiAccount=false', () => {
-      registerGraphTools(server, graphClient, false);
+      registerGraphTools(server, graphClient);
 
       const toolCall = registerToolSpy.mock.calls.find(([name]) => name === 'list-mail-messages');
       expect(toolCall).toBeDefined();
@@ -67,9 +64,10 @@ describe('Multi-account support', () => {
     });
 
     it('should use z.string (not z.enum) to accept mid-session accounts', () => {
-      registerGraphTools(server, graphClient, false, undefined, false, undefined, true, [
-        'user@outlook.com',
-      ]);
+      registerGraphTools(server, graphClient, {
+        multiAccount: true,
+        accountNames: ['user@outlook.com'],
+      });
 
       const toolCall = registerToolSpy.mock.calls.find(([name]) => name === 'list-mail-messages');
       const schema = toolCall![1].inputSchema.shape as Record<string, unknown>;
@@ -87,18 +85,15 @@ describe('Multi-account support', () => {
         getSelectedAccountId: vi.fn().mockReturnValue(null),
       };
 
-      registerGraphTools(
-        server,
-        graphClient,
-        false,
-        undefined,
-        false,
-        mockAuthManager as any,
-        true,
-        ['user@outlook.com']
-      );
+      registerGraphTools(server, graphClient, {
+        authManager: mockAuthManager as any,
+        multiAccount: true,
+        accountNames: ['user@outlook.com'],
+      });
 
-      const listAccountsCalls = toolSpy.mock.calls.filter(([name]) => name === 'list-accounts');
+      const listAccountsCalls = registerToolSpy.mock.calls.filter(
+        ([name]) => name === 'list-accounts'
+      );
       expect(listAccountsCalls).toHaveLength(0);
     });
 
@@ -118,18 +113,15 @@ describe('Multi-account support', () => {
 
       // Simulate server boot: auth-tools first, then graph-tools
       registerAuthTools(server as any, mockAuthManager as any);
-      registerGraphTools(
-        server,
-        graphClient,
-        false,
-        undefined,
-        false,
-        mockAuthManager as any,
-        true,
-        ['user@outlook.com']
-      );
+      registerGraphTools(server, graphClient, {
+        authManager: mockAuthManager as any,
+        multiAccount: true,
+        accountNames: ['user@outlook.com'],
+      });
 
-      const listAccountsCalls = toolSpy.mock.calls.filter(([name]) => name === 'list-accounts');
+      const listAccountsCalls = registerToolSpy.mock.calls.filter(
+        ([name]) => name === 'list-accounts'
+      );
       expect(listAccountsCalls).toHaveLength(1);
     });
   });
@@ -151,13 +143,12 @@ describe('Multi-account support', () => {
         isOAuthModeEnabled: vi.fn().mockReturnValue(false),
       };
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- handler type varies across McpServer.tool() overloads
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       let listAccountsHandler: ((...args: any[]) => any) | undefined;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- McpServer.tool() has ~6 overloads; capturing requires any
-      const captureSpy = vi.spyOn(server, 'tool').mockImplementation(((...args: any[]) => {
-        // Capture the handler — it's the last argument regardless of overload
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const captureSpy = registerToolSpy.mockImplementation(((...args: any[]) => {
         const name = args[0];
-        const handler = args[args.length - 1];
+        const handler = args[2];
         if (name === 'list-accounts' && typeof handler === 'function') {
           listAccountsHandler = handler;
         }
@@ -202,11 +193,11 @@ describe('Multi-account support', () => {
         isOAuthModeEnabled: vi.fn().mockReturnValue(false),
       };
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- handler type varies across McpServer.tool() overloads
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       let listAccountsHandler: ((...args: any[]) => any) | undefined;
-      vi.spyOn(server, 'tool').mockImplementation(((...args: any[]) => {
+      registerToolSpy.mockImplementation(((...args: any[]) => {
         const name = args[0];
-        const handler = args[args.length - 1];
+        const handler = args[2];
         if (name === 'list-accounts' && typeof handler === 'function') {
           listAccountsHandler = handler;
         }
@@ -304,16 +295,11 @@ describe('Multi-account support', () => {
           expectedHomeAccountId: null,
         });
 
-        registerGraphTools(
-          server,
-          graphClient,
-          false,
-          undefined,
-          false,
+        registerGraphTools(server, graphClient, {
           authManager,
-          await authManager.isMultiAccount(),
-          ['user@outlook.com', 'work@company.com']
-        );
+          multiAccount: await authManager.isMultiAccount(),
+          accountNames: ['user@outlook.com', 'work@company.com'],
+        });
 
         const toolCall = registerToolSpy.mock.calls.find(([name]) => name === 'list-mail-messages');
         const schema = toolCall![1].inputSchema.shape as Record<string, unknown>;

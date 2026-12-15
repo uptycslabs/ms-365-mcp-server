@@ -14,22 +14,26 @@
  * conditions so both call sites apply them identically.
  */
 import logger from '../logger.js';
+import { getDefaultTimezone } from './default-timezone.js';
 
-/**
- * Delta tools where Graph does NOT support `$top`. The calendarView delta function
- * lists `$top` neither as supported nor among its rejected params; page size is
- * controlled via `Prefer: odata.maxpagesize` instead. By contrast message/driveItem/site
- * delta explicitly document `$top` support, so it must be preserved for those.
- * See https://learn.microsoft.com/en-us/graph/api/event-delta
- */
-export const TOP_UNSUPPORTED_DELTA_TOOLS = new Set([
-  'list-calendar-events-delta',
-  'list-calendar-view-delta',
-]);
+/** The query contract fields of an endpoints.json entry. */
+export interface QueryParamConfig {
+  queryParams?: readonly string[];
+  maxTop?: number;
+  defaultSelect?: string;
+}
 
-/** True when `$top`/`top` must be omitted entirely from a tool's schema. */
-export function shouldOmitTopParam(toolAlias: string): boolean {
-  return TOP_UNSUPPORTED_DELTA_TOOLS.has(toolAlias);
+/** False when the endpoint's `queryParams` leaves out `bareName` (bare, lowercase). */
+export function isQueryParamSupported(
+  config: QueryParamConfig | undefined,
+  bareName: string
+): boolean {
+  return config?.queryParams?.some((name) => name.toLowerCase() === bareName) ?? true;
+}
+
+/** A parameter name in the form isQueryParamSupported takes: no leading $, lowercase. */
+function bareQueryName(name: string): string {
+  return name.replace(/^\$/, '').toLowerCase();
 }
 
 /**
@@ -66,11 +70,30 @@ export function isFetchAllPagesApplicable(tool: { method: string; path: string }
   return tool.method.toUpperCase() === 'GET' && tool.path.includes('/') && paginationAllowed();
 }
 
-export const FILTER_PARAM_DESCRIPTION =
-  'OData filter expression. Add $count=true for advanced filters (flag/flagStatus, contains()). Cannot combine with $search.';
+// A sentence paired with the query option it points at is left out where the tool doesn't
+// take that option, so no description sends the model to something Graph rejects.
+type Sentence = string | readonly [text: string, option: string];
 
-export const SEARCH_PARAM_DESCRIPTION =
-  'KQL search query — wrap value in double quotes. Cannot combine with $filter.';
+function describeWith(sentences: readonly Sentence[], config?: QueryParamConfig): string {
+  return sentences
+    .filter((s) => typeof s === 'string' || isQueryParamSupported(config, s[1]))
+    .map((s) => (typeof s === 'string' ? s : s[0]))
+    .join(' ');
+}
+
+const FILTER_SENTENCES: readonly Sentence[] = [
+  'OData filter expression.',
+  ['Add $count=true for advanced filters (flag/flagStatus, contains()).', 'count'],
+  ['Cannot combine with $search.', 'search'],
+];
+
+// Reaches ~100 tools, most of them calendar/OneNote/SharePoint/Teams/Planner, so it stays
+// short. Mail quoting is repaired server-side by normalizeSearchQueryParam, which is why
+// this no longer spells the mail rule out; directory has no such repair, so it gets a clause.
+const SEARCH_SENTENCES: readonly Sentence[] = [
+  'KQL search query in one pair of double quotes; directory (users/groups) instead quotes each clause with no outer pair.',
+  ['Cannot combine with $filter.', 'filter'],
+];
 
 export const SELECT_PARAM_DESCRIPTION =
   'Comma-separated fields to return, e.g. id,subject,from,receivedDateTime';
@@ -78,35 +101,95 @@ export const SELECT_PARAM_DESCRIPTION =
 // The spec describes every $expand as "Expand related entities", which says nothing about
 // what is expandable. Models pass non-navigation properties — message body is the one I
 // hit repeatedly — and Graph answers 400 "Parsing OData Select and Expand failed".
-export const EXPAND_PARAM_DESCRIPTION =
-  'Navigation properties to inline, e.g. attachments on a message or event. Only ' +
-  'navigation properties can be expanded: expanding a non-navigation property such ' +
-  'as a message body fails with "Parsing OData Select and Expand failed", and an ' +
-  'unsupported value may be ignored rather than reported. Request ordinary fields ' +
-  'with $select instead.';
+// The one-relationship limit is in Microsoft's docs but not the spec, and the array
+// schema invites passing several.
+const EXPAND_SENTENCES: readonly Sentence[] = [
+  'Navigation properties to inline, e.g. attachments on a message or event.',
+  'Only navigation properties can be expanded: expanding a non-navigation property such as a message body fails with "Parsing OData Select and Expand failed".',
+  ['Request ordinary fields with $select instead.', 'select'],
+  'Some APIs accept only one relationship per request, so prefer a single value.',
+  'Some relationships support nested selection, e.g. children($select=id,name).',
+];
 
 export const ORDERBY_PARAM_DESCRIPTION = 'Sort expression, e.g. receivedDateTime desc';
 
-export const TOP_PARAM_DESCRIPTION =
-  'Page size (Graph $top). Start small (e.g. 5–15) so responses fit the model context; ' +
-  'raise only if needed. Use $select to return fewer fields per item. ' +
-  'For more rows, use @odata.nextLink from the response instead of a very large $top.';
+const TOP_SENTENCES: readonly Sentence[] = [
+  'Page size (Graph $top).',
+  'Start small (e.g. 5–15) so responses fit the model context; raise only if needed.',
+  ['Use $select to return fewer fields per item.', 'select'],
+];
 
-export const SKIP_PARAM_DESCRIPTION = 'Items to skip for pagination. Not supported with $search.';
+// fetchAllPages sends every request with the caller's $top, so a small one means many
+// requests and reaches the page cap sooner (#893).
+function getTopParamDescription(config?: QueryParamConfig): string {
+  const moreRows = paginationAllowed()
+    ? "For every row, use fetchAllPages; $top is then each page's size, not a limit, so raise it to need fewer requests."
+    : 'For more rows, use @odata.nextLink from the response instead of a very large $top.';
+  return `${describeWith(TOP_SENTENCES, config)} ${moreRows}`;
+}
+
+const SKIP_SENTENCES: readonly Sentence[] = [
+  'Items to skip for pagination.',
+  ['Not supported with $search.', 'search'],
+];
+
+// Reaches ~100 tools, like $search, so it stays short. It asks for the whole link because
+// normalizeSkiptokenQueryParam in graph-tools.ts reads both $skiptoken and $skip out of it.
+export const SKIPTOKEN_PARAM_DESCRIPTION =
+  'Next page: the @odata.nextLink from the previous response. Keep the other arguments the same.';
+
+// Query options that only exist on a collection, which are used to determine if
+// skiptoken pagination is allowed
+const COLLECTION_QUERY_PARAMS = new Set(['top', 'filter', 'orderby', 'count']);
+
+// Whether a tool returns a collection and can take a `skiptoken`: as listed in its
+// queryParams, otherwise guessed from the parameter names in its schema.
+export function isSkiptokenApplicable(
+  tool: { method: string },
+  paramNames: Iterable<string>,
+  config?: QueryParamConfig
+): boolean {
+  if (tool.method.toUpperCase() !== 'GET') return false;
+  if (config?.queryParams) return isQueryParamSupported(config, 'skiptoken');
+  for (const name of paramNames) {
+    if (COLLECTION_QUERY_PARAMS.has(bareQueryName(name))) return true;
+  }
+  return false;
+}
+
+// Delta tools whose Graph links page with token= rather than $skiptoken (deltaToken in
+// endpoints.json). normalizeDeltaTokenParam in graph-tools.ts reads the token out of a link.
+export const DELTA_TOKEN_PARAM_DESCRIPTION =
+  'Delta state to resume from: the @odata.deltaLink from the last sync to get only the changes since then, the @odata.nextLink for the next page, or latest to skip existing items and get a deltaLink for changes from now. Omit to enumerate everything.';
 
 export const COUNT_PARAM_DESCRIPTION =
-  'Set true to enable advanced query mode (ConsistencyLevel: eventual). Required for complex $filter on flag/flagStatus or contains().';
+  'Set true to enable advanced query mode (ConsistencyLevel: eventual). Required for complex $filter on flag/flagStatus or contains(). The response then includes @odata.count, the total for the filtered collection, which can exceed the items returned when fetchAllPages hits its page/item cap.';
+
+export const MEMBER_NAME_PARAM_DESCRIPTION =
+  "Case-insensitive text to match against each member's displayName and email. Applied after $select projection, so only fields you can see are matched. Without fetchAllPages only the fetched page is filtered, and @odata.count still reports the unfiltered total.";
 
 export const CONFIRM_PARAM_DESCRIPTION =
   'For destructive operations when the confirm gate is enabled (MS365_MCP_REQUIRE_CONFIRM=true; off by default). ' +
   'Set to true only after the user has explicitly approved this action. ' +
   'When the gate is on, calls without confirm: true return { error: "confirmation_required" } without touching user data.';
 
-export const TIMEZONE_PARAM_DESCRIPTION =
-  'IANA timezone name (e.g., "America/New_York", "Europe/London", "Asia/Tokyo") for calendar event times. If not specified, times are returned in UTC.';
+export const IF_MATCH_PARAM_DESCRIPTION =
+  'Optional ETag for a conditional write. Use the ETag from your last read of the same item (the eTag field, or the ETag response header when includeHeaders=true); if it is stale, Graph returns 412 and does not apply the change.';
+
+export function getTimezoneParamDescription(): string {
+  const zone = getDefaultTimezone() ?? 'UTC';
+  return `IANA timezone name (e.g., "America/New_York", "Europe/London", "Asia/Tokyo") for calendar event times. If not specified, times are returned in ${zone}.`;
+}
 
 export const EXPAND_EXTENDED_PROPERTIES_PARAM_DESCRIPTION =
   'When true, expands singleValueExtendedProperties on each event. Use this to retrieve custom extended properties (e.g., sync metadata) stored on calendar events.';
+
+export function getAcceptParamDescription(acceptType: string): string {
+  return (
+    `Accept header for the response representation. Defaults to "${acceptType}". ` +
+    'Leave unset unless you need a different format.'
+  );
+}
 
 /**
  * Layer 2 of multi-account support: account names are surfaced in the description
@@ -123,31 +206,47 @@ export function getAccountParamDescription(accountNames: string[]): string {
   );
 }
 
-export function getFetchAllPagesParamDescription(maxPages: number): string {
+// The text sits on every GET tool, single items included, and a missing queryParams
+// reads as "takes everything", so an option is only named when the tool's own
+// parameters ($select and select alike) have it too.
+export function getFetchAllPagesParamDescription(
+  maxPages: number,
+  config?: QueryParamConfig,
+  paramNames?: Iterable<string>
+): string {
+  const names = paramNames && new Set([...paramNames].map(bareQueryName));
+  const narrowing = ['select', 'filter']
+    .filter((option) => isQueryParamSupported(config, option) && (names?.has(option) ?? true))
+    .map((option) => `$${option}`)
+    .join('/');
   return (
     `Follow @odata.nextLink and merge up to ${maxPages} pages into one response. ` +
-    'Can return enormous payloads—only when the user explicitly needs a full export. ' +
-    'Prefer a small $top first, then paginate or narrow with $filter/$search.'
+    `Use when the answer needs every item (totals, grouping)${narrowing ? `, always with ${narrowing}` : ''}: the merge can be large.`
   );
 }
 
-/** Maps a bare or `$`-prefixed OData param name to its shared description text. */
-export function getODataParamDescription(bareName: string): string | undefined {
+/** The shared description text for a bare OData param name, worded for this endpoint. */
+export function getODataParamDescription(
+  bareName: string,
+  config?: QueryParamConfig
+): string | undefined {
   switch (bareName) {
     case 'filter':
-      return FILTER_PARAM_DESCRIPTION;
+      return describeWith(FILTER_SENTENCES, config);
     case 'search':
-      return SEARCH_PARAM_DESCRIPTION;
+      return describeWith(SEARCH_SENTENCES, config);
     case 'select':
-      return SELECT_PARAM_DESCRIPTION;
+      return config?.defaultSelect
+        ? `${SELECT_PARAM_DESCRIPTION}. Defaults to ${config.defaultSelect}; a value replaces that list, e.g. id,webLink,body.`
+        : SELECT_PARAM_DESCRIPTION;
     case 'expand':
-      return EXPAND_PARAM_DESCRIPTION;
+      return describeWith(EXPAND_SENTENCES, config);
     case 'orderby':
       return ORDERBY_PARAM_DESCRIPTION;
     case 'top':
-      return TOP_PARAM_DESCRIPTION;
+      return getTopParamDescription(config);
     case 'skip':
-      return SKIP_PARAM_DESCRIPTION;
+      return describeWith(SKIP_SENTENCES, config);
     case 'count':
       return COUNT_PARAM_DESCRIPTION;
     default:

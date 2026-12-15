@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { registerGraphTools } from '../src/graph-tools.js';
 import type { GraphClient } from '../src/graph-client.js';
+import { registerGraphTools, UTILITY_TOOLS } from '../src/graph-tools.js';
 
 vi.mock('../src/logger.js', () => ({
   default: {
@@ -21,14 +21,29 @@ vi.mock('../src/generated/client.js', () => ({
         path: '/me/calendarView',
         description: 'The calendar view for the calendar.',
         parameters: [
-          { name: 'startDateTime', type: 'Query', schema: z.string() },
-          { name: 'endDateTime', type: 'Query', schema: z.string() },
-          { name: 'top', type: 'Query', schema: z.number().int().optional() },
-          { name: 'skip', type: 'Query', schema: z.number().int().optional() },
-          { name: 'select', type: 'Query', schema: z.array(z.string()).optional() },
-          { name: 'orderby', type: 'Query', schema: z.array(z.string()).optional() },
-          { name: 'filter', type: 'Query', schema: z.string().optional() },
-          { name: 'expand', type: 'Query', schema: z.array(z.string()).optional() },
+          { name: 'startDateTime', wireName: 'startDateTime', type: 'Query', schema: z.string() },
+          { name: 'endDateTime', wireName: 'endDateTime', type: 'Query', schema: z.string() },
+          { name: 'top', wireName: '$top', type: 'Query', schema: z.number().int().optional() },
+          { name: 'skip', wireName: '$skip', type: 'Query', schema: z.number().int().optional() },
+          {
+            name: 'select',
+            wireName: '$select',
+            type: 'Query',
+            schema: z.array(z.string()).optional(),
+          },
+          {
+            name: 'orderby',
+            wireName: '$orderby',
+            type: 'Query',
+            schema: z.array(z.string()).optional(),
+          },
+          { name: 'filter', wireName: '$filter', type: 'Query', schema: z.string().optional() },
+          {
+            name: 'expand',
+            wireName: '$expand',
+            type: 'Query',
+            schema: z.array(z.string()).optional(),
+          },
         ],
       },
       {
@@ -38,14 +53,29 @@ vi.mock('../src/generated/client.js', () => ({
         description: 'The calendar view for a specific calendar.',
         parameters: [
           { name: 'calendarId', type: 'Path', schema: z.string() },
-          { name: 'startDateTime', type: 'Query', schema: z.string() },
-          { name: 'endDateTime', type: 'Query', schema: z.string() },
-          { name: 'top', type: 'Query', schema: z.number().int().optional() },
-          { name: 'skip', type: 'Query', schema: z.number().int().optional() },
-          { name: 'select', type: 'Query', schema: z.array(z.string()).optional() },
-          { name: 'orderby', type: 'Query', schema: z.array(z.string()).optional() },
-          { name: 'filter', type: 'Query', schema: z.string().optional() },
-          { name: 'expand', type: 'Query', schema: z.array(z.string()).optional() },
+          { name: 'startDateTime', wireName: 'startDateTime', type: 'Query', schema: z.string() },
+          { name: 'endDateTime', wireName: 'endDateTime', type: 'Query', schema: z.string() },
+          { name: 'top', wireName: '$top', type: 'Query', schema: z.number().int().optional() },
+          { name: 'skip', wireName: '$skip', type: 'Query', schema: z.number().int().optional() },
+          {
+            name: 'select',
+            wireName: '$select',
+            type: 'Query',
+            schema: z.array(z.string()).optional(),
+          },
+          {
+            name: 'orderby',
+            wireName: '$orderby',
+            type: 'Query',
+            schema: z.array(z.string()).optional(),
+          },
+          { name: 'filter', wireName: '$filter', type: 'Query', schema: z.string().optional() },
+          {
+            name: 'expand',
+            wireName: '$expand',
+            type: 'Query',
+            schema: z.array(z.string()).optional(),
+          },
         ],
       },
       {
@@ -56,8 +86,8 @@ vi.mock('../src/generated/client.js', () => ({
         parameters: [
           { name: 'calendarId', type: 'Path', schema: z.string() },
           { name: 'eventId', type: 'Path', schema: z.string() },
-          { name: 'startDateTime', type: 'Query', schema: z.string() },
-          { name: 'endDateTime', type: 'Query', schema: z.string() },
+          { name: 'startDateTime', wireName: 'startDateTime', type: 'Query', schema: z.string() },
+          { name: 'endDateTime', wireName: 'endDateTime', type: 'Query', schema: z.string() },
         ],
       },
     ],
@@ -65,12 +95,12 @@ vi.mock('../src/generated/client.js', () => ({
 }));
 
 describe('Calendar View Tools', () => {
-  let mockServer: { tool: ReturnType<typeof vi.fn>; registerTool: ReturnType<typeof vi.fn> };
+  let mockServer: { registerTool: ReturnType<typeof vi.fn> };
   let mockGraphClient: GraphClient;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockServer = { tool: vi.fn(), registerTool: vi.fn() };
+    mockServer = { registerTool: vi.fn() };
     mockGraphClient = {
       graphRequest: vi.fn().mockResolvedValue({
         content: [{ type: 'text', text: JSON.stringify({ value: [] }) }],
@@ -79,7 +109,7 @@ describe('Calendar View Tools', () => {
   });
 
   function getToolHandler(toolName: string) {
-    registerGraphTools(mockServer, mockGraphClient, false);
+    registerGraphTools(mockServer, mockGraphClient);
     const call = mockServer.registerTool.mock.calls.find((c: unknown[]) => c[0] === toolName);
     expect(call).toBeDefined();
     return call![call!.length - 1] as (params: Record<string, unknown>) => Promise<unknown>;
@@ -87,7 +117,7 @@ describe('Calendar View Tools', () => {
 
   describe('tool registration', () => {
     it('should register all three calendar view/instances tools', () => {
-      registerGraphTools(mockServer, mockGraphClient, false);
+      registerGraphTools(mockServer, mockGraphClient);
 
       const toolNames = mockServer.registerTool.mock.calls.map((call: unknown[]) => call[0]);
       expect(toolNames).toContain('get-calendar-view');
@@ -96,7 +126,7 @@ describe('Calendar View Tools', () => {
     });
 
     it('should include timezone parameter for calendar view tools', () => {
-      registerGraphTools(mockServer, mockGraphClient, false);
+      registerGraphTools(mockServer, mockGraphClient);
 
       for (const call of mockServer.registerTool.mock.calls) {
         const toolName = call[0] as string;
@@ -116,7 +146,7 @@ describe('Calendar View Tools', () => {
     });
 
     it('should include expandExtendedProperties parameter for calendar view tools', () => {
-      registerGraphTools(mockServer, mockGraphClient, false);
+      registerGraphTools(mockServer, mockGraphClient);
 
       for (const call of mockServer.registerTool.mock.calls) {
         const toolName = call[0] as string;
@@ -136,18 +166,15 @@ describe('Calendar View Tools', () => {
     });
 
     it('should include fetchAllPages parameter for GET tools', () => {
-      registerGraphTools(mockServer, mockGraphClient, false);
+      registerGraphTools(mockServer, mockGraphClient);
 
-      for (const call of mockServer.registerTool.mock.calls) {
-        const toolName = call[0] as string;
-        // Skip utilities and read-only POST query tools that are not GET Graph endpoints.
-        if (
-          toolName === 'parse-teams-url' ||
-          toolName === 'download-bytes' ||
-          toolName === 'copilot-retrieve' ||
-          toolName === 'get-download-url'
-        )
-          continue;
+      // Utilities and read-only POST query tools are not GET Graph endpoints
+      const skip = new Set([...UTILITY_TOOLS.map((t) => t.name), 'copilot-retrieve']);
+      const calls = mockServer.registerTool.mock.calls.filter(
+        (call: unknown[]) => !skip.has(call[0] as string)
+      );
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) {
         const paramSchema = (call[1] as { inputSchema: z.AnyZodObject }).inputSchema
           .shape as Record<string, z.ZodTypeAny>;
         expect(paramSchema).toHaveProperty('fetchAllPages');
@@ -155,7 +182,7 @@ describe('Calendar View Tools', () => {
     });
 
     it('should append llmTip to tool descriptions', () => {
-      registerGraphTools(mockServer, mockGraphClient, false);
+      registerGraphTools(mockServer, mockGraphClient);
 
       for (const call of mockServer.registerTool.mock.calls) {
         const toolName = call[0] as string;
